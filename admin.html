@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drillion Admin</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 1rem auto; padding: 0 1rem; }
+  fieldset { margin-bottom: 1rem; }
+  label { display: block; margin: .5rem 0; }
+  input, select, button { font-size: 1rem; max-width: 100%; }
+  pre { border: 1px solid #888; padding: .75rem; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>Drillion Admin</h1>
+
+<fieldset><legend>Key and files</legend>
+  <label>Admin key <input id="key" type="password" autocomplete="off"></label>
+  <label>Question bank (select all seven) <input id="bank" type="file" accept=".json" multiple></label>
+  <label>schedule.json <input id="schedule" type="file" accept=".json"></label>
+</fieldset>
+
+<fieldset><legend>Publish</legend>
+  <label>From <input id="from" type="date"> To <input id="to" type="date"></label>
+  <label><input id="force" type="checkbox"> Force (needed for today or earlier)</label>
+  <button id="validate" type="button">Validate</button>
+  <button id="publish" type="button">Publish</button>
+  <button id="coverage" type="button">Coverage</button>
+</fieldset>
+
+<fieldset><legend>Test Match</legend>
+  <label>Question <select id="question"></select></label>
+  <label>Guess <input id="guess" type="text" maxlength="80" autocomplete="off"></label>
+  <button id="match" type="button">Test Match</button>
+</fieldset>
+
+<fieldset><legend>Matcher self-test</legend>
+  <label>selftest.json <input id="selftest" type="file" accept=".json"></label>
+  <button id="run" type="button">Run self-test</button>
+</fieldset>
+
+<pre id="out" role="status">Ready.</pre>
+
+<script type="module">
+import { WORKER_URL } from './js/config.js';
+
+const $ = (id) => document.getElementById(id);
+const show = (lines) => { $('out').textContent = [].concat(lines).join('\n'); };
+
+async function api(path, body) {
+  const res = await fetch(WORKER_URL + path, {
+    method: body ? 'POST' : 'GET',
+    headers: {
+      Authorization: `Bearer ${$('key').value.trim()}`,
+      ...(body && { 'Content-Type': 'application/json' }),
+    },
+    body: body && JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error([data.message, ...(data.errors || [])].join('\n'));
+  }
+  return data;
+}
+
+async function readJson(file) {
+  try {
+    return JSON.parse(await file.text());
+  } catch (err) {
+    throw new Error(`${file.name}: ${err.message}`);
+  }
+}
+
+async function loadBank() {
+  const files = [...$('bank').files];
+  if (!files.length) throw new Error('Choose the question files first.');
+  const bank = new Map();
+  for (const file of files) {
+    for (const q of [].concat(await readJson(file))) {
+      if (bank.has(q.id)) throw new Error(`Duplicate question ID: ${q.id}`);
+      bank.set(q.id, q);
+    }
+  }
+  return bank;
+}
+
+async function buildDays() {
+  const bank = await loadBank();
+  const file = $('schedule').files[0];
+  if (!file) throw new Error('Choose schedule.json first.');
+  const schedule = await readJson(file);
+
+  // Check the whole schedule for reused IDs, whatever range is selected
+  const usedOn = new Map();
+  const problems = [];
+  for (const [date, ids] of Object.entries(schedule)) {
+    for (const id of ids) {
+      if (usedOn.has(id)) problems.push(`${id} is used on ${usedOn.get(id)} and ${date}.`);
+      if (!bank.has(id)) problems.push(`${date}: ${id} is not in the files you chose.`);
+      usedOn.set(id, date);
+    }
+  }
+  if (problems.length) throw new Error(problems.join('\n'));
+
+  const from = $('from').value;
+  const to = $('to').value;
+  const days = Object.keys(schedule)
+    .filter((d) => (!from || d >= from) && (!to || d <= to))
+    .sort()
+    .map((date) => ({ date, questions: schedule[date].map((id) => bank.get(id)) }));
+  if (!days.length) throw new Error('No scheduled dates in that range.');
+  return days;
+}
+
+// One day per request keeps each request small for the Worker
+async function validateAll(days) {
+  const errors = [];
+  const warnings = [];
+  for (const day of days) {
+    const result = await api('/admin/validate', { days: [day] });
+    errors.push(...result.errors);
+    warnings.push(...result.warnings);
+  }
+  return { errors, warnings };
+}
+
+const report = ({ errors, warnings }) => [
+  `${errors.length} error(s), ${warnings.length} warning(s)`,
+  ...errors.map((e) => `ERROR ${e}`),
+  ...warnings.map((w) => `warning ${w}`),
+];
+
+function on(id, action) {
+  $(id).addEventListener('click', async () => {
+    $(id).disabled = true;
+    show('Working...');
+    try {
+      show(await action());
+    } catch (err) {
+      show(`FAILED\n${err.message}`);
+    } finally {
+      $(id).disabled = false;
+    }
+  });
+}
+
+on('validate', async () => report(await validateAll(await buildDays())));
+
+on('publish', async () => {
+  const days = await buildDays();
+  const checked = await validateAll(days);
+  if (checked.errors.length) return ['Nothing was published.', ...report(checked)];
+  const done = [];
+  for (const day of days) {
+    try {
+      await api('/admin/publish', { days: [day], force: $('force').checked });
+    } catch (err) {
+      throw new Error(`Published: ${done.join(', ') || 'none'}\n${err.message}`);
+    }
+    done.push(day.date);
+  }
+  return [`Published: ${done.join(', ')}`, ...report(checked)];
+});
+
+on('coverage', async () => {
+  const { today, dates } = await api('/admin/coverage');
+  return [`Today (UTC): ${today}`, `Published in the next 60 days: ${dates.join(', ') || 'none'}`];
+});
+
+let questions = new Map();
+$('bank').addEventListener('change', async () => {
+  try {
+    questions = await loadBank();
+    $('question').replaceChildren(
+      ...[...questions.values()].map((q) => new Option(`${q.id}: ${q.prompt}`, q.id)),
+    );
+    show(`Loaded ${questions.size} questions.`);
+  } catch (err) {
+    show(`FAILED\n${err.message}`);
+  }
+});
+
+on('match', async () => {
+  const question = questions.get($('question').value);
+  if (!question) throw new Error('Choose the question files first.');
+  const r = await api('/admin/match', { question, text: $('guess').value });
+  return [
+    r.valid ? `VALID: ${r.answer} (${r.rarity})` : 'INVALID',
+    `Matched by: ${r.how}`,
+    `Read as: ${r.normalized}`,
+  ];
+});
+
+on('run', async () => {
+  const file = $('selftest').files[0];
+  if (!file) throw new Error('Choose selftest.json first.');
+  const test = await readJson(file);
+  const byId = new Map(test.questions.map((q) => [q.id, q]));
+  const lines = [];
+  let failed = 0;
+  for (const c of test.cases) {
+    const r = await api('/admin/match', { question: byId.get(c.question), text: c.input });
+    const pass = r.answer === c.expect && (!c.how || r.how === c.how);
+    if (!pass) failed++;
+    lines.push(`${pass ? 'PASS' : 'FAIL'}  "${c.input}" -> ${r.answer ?? 'invalid'} (${r.how})`);
+  }
+  return [`${test.cases.length - failed} of ${test.cases.length} passed`, ...lines];
+});
+</script>
+</body>
+</html>
