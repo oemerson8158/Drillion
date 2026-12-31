@@ -5,6 +5,13 @@ const MIN_ANSWERS = 30;
 const MAX_INPUT = 80;
 const CATEGORIES = ['Animals', 'Geography', 'Science', 'History', 'Food', 'Sports', 'Entertainment',
   'Technology', 'Nature', 'General Knowledge', 'Literature', 'Mathematics'];
+const QUESTIONS_PER_DAY = 7;
+const QUESTION_MS = 25_000;
+const GRACE_MS = 1_500;                // extra time allowed for network delay
+const FINISH_WINDOW_MS = 30 * 60_000;  // yesterday's run can be finished this long after reset
+const CACHE_MS = 5 * 60_000;
+const DAY_MS = 86_400_000;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ================= HELPERS =================
 class HttpError extends Error {
@@ -49,6 +56,25 @@ function corsHeaders(request, env) {
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };
+}
+
+// ================= CONTENT =================
+const dayCache = new Map(); // date -> { day, loadedAt }
+
+async function loadDay(env, date) {
+  const hit = dayCache.get(date);
+  if (hit && Date.now() - hit.loadedAt < CACHE_MS) return hit.day;
+  const day = await env.QUESTIONS.get(`day:${date}`, 'json');
+  if (!day) return null; // misses are not cached, so a late publish shows up at once
+  if (dayCache.size >= 3) dayCache.clear();
+  dayCache.set(date, { day, loadedAt: Date.now() });
+  return day;
+}
+
+async function requireDay(env, date) {
+  const day = await loadDay(env, date);
+  if (!day) throw new HttpError(404, 'no_content', 'The mine is closed today.');
+  return day;
 }
 
 // ================= MATCHER (pure) =================
@@ -165,6 +191,207 @@ export function matchAnswer(question, text) {
     closest.push(n);
   }
   return closest.length ? decide(closest, 'spelling') : miss('none');
+}
+
+// ================= PLAYER ROUTES =================
+function requirePlayer(request) {
+  const id = request.headers.get('X-Player-Id') || '';
+  if (!UUID.test(id)) throw new HttpError(400, 'bad_player', 'Missing or invalid player ID.');
+  return id.toLowerCase();
+}
+
+function requireDate(date) {
+  if (!isDate(date)) throw new HttpError(400, 'bad_date', 'Send a date as YYYY-MM-DD.');
+}
+
+// Play is allowed for today, or for a run from yesterday just after reset
+function requireOpenDate(date, run, now) {
+  const today = utcDate(now);
+  if (date === today) return;
+  const finishing = run && date === utcDate(now - DAY_MS) && now - Date.parse(today) < FINISH_WINDOW_MS;
+  if (!finishing) throw new HttpError(409, 'wrong_date', 'That drill is not open.');
+}
+
+function puzzleNumber(env, date) {
+  if (!isDate(env.LAUNCH_DATE)) return null;
+  return Math.round((Date.parse(date) - Date.parse(env.LAUNCH_DATE)) / DAY_MS) + 1;
+}
+
+const getRun = (env, player, date) =>
+  env.DB.prepare('SELECT * FROM runs WHERE player_id = ? AND date = ?').bind(player, date).first();
+
+const getAnswer = (env, player, date, index) =>
+  env.DB.prepare('SELECT * FROM answers WHERE player_id = ? AND date = ? AND q_index = ?')
+    .bind(player, date, index).first();
+
+const publicResult = (row) => ({
+  index: row.q_index,
+  submitted: row.submitted,
+  outcome: row.outcome,
+  answer: row.answer,
+  rarity: row.rarity,
+  points: row.points,
+});
+
+// Stores one result and advances the run, in one transaction.
+// Both statements do nothing if the run has already moved past this question.
+async function saveResult(env, run, result, now) {
+  const { player_id: player, date, current_q: index } = run;
+  const { submitted = null, outcome, answer = null, rarity = null } = result;
+  const points = outcome === 'valid' ? POINTS[rarity] : 0;
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO answers
+         (player_id, date, q_index, submitted, outcome, answer, rarity, points, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM runs WHERE player_id = ? AND date = ? AND current_q = ?)`,
+    ).bind(player, date, index, submitted, outcome, answer, rarity, points, now, player, date, index),
+    env.DB.prepare(
+      `UPDATE runs SET
+         score = (SELECT COALESCE(SUM(points), 0) FROM answers WHERE player_id = ? AND date = ?),
+         current_q = current_q + 1,
+         q_started_at = NULL,
+         completed_at = CASE WHEN current_q + 1 >= ? THEN ? ELSE NULL END
+       WHERE player_id = ? AND date = ? AND current_q = ?`,
+    ).bind(player, date, QUESTIONS_PER_DAY, now, player, date, index),
+  ]);
+  return getAnswer(env, player, date, index);
+}
+
+const isExpired = (run, now) =>
+  run.q_started_at !== null && now > run.q_started_at + QUESTION_MS + GRACE_MS;
+
+async function apiToday(request, env) {
+  const player = requirePlayer(request);
+  const date = utcDate();
+  await requireDay(env, date);
+  const run = await getRun(env, player, date);
+  let status = 'new';
+  if (run) status = run.completed_at === null ? 'in_progress' : 'complete';
+  return json({
+    date,
+    number: puzzleNumber(env, date),
+    status,
+    score: run?.score ?? 0,
+    serverNow: Date.now(),
+    nextResetAt: Date.parse(date) + DAY_MS,
+  });
+}
+
+async function apiQuestion(request, env) {
+  const now = Date.now();
+  const player = requirePlayer(request);
+  const { date } = await readBody(request);
+  requireDate(date);
+
+  let run = await getRun(env, player, date);
+  requireOpenDate(date, run, now);
+  const day = await requireDay(env, date); // before creating a run, so no attempt is used up
+  if (!run) {
+    await env.DB.prepare('INSERT OR IGNORE INTO runs (player_id, date, created_at) VALUES (?, ?, ?)')
+      .bind(player, date, now).run();
+    run = await getRun(env, player, date);
+  }
+
+  let timeout = null;
+  if (run.completed_at === null && isExpired(run, now)) {
+    timeout = publicResult(await saveResult(env, run, { outcome: 'timeout' }, now));
+    run = await getRun(env, player, date);
+  }
+
+  if (run.completed_at === null && run.q_started_at === null) {
+    // Only fills an empty start time, so asking again never resets the clock
+    await env.DB.prepare(
+      `UPDATE runs SET q_started_at = ?
+       WHERE player_id = ? AND date = ? AND q_started_at IS NULL AND completed_at IS NULL`,
+    ).bind(Date.now(), player, date).run();
+    run = await getRun(env, player, date);
+  }
+
+  if (run.completed_at !== null) {
+    return json({ complete: true, date, score: run.score, timeout, serverNow: Date.now() });
+  }
+
+  // Pick fields one by one: answers and reject must never leave the server
+  const question = day.questions[run.current_q];
+  return json({
+    complete: false,
+    date,
+    index: run.current_q,
+    category: question.category,
+    prompt: question.prompt,
+    rule: question.rule ?? null,
+    deadline: run.q_started_at + QUESTION_MS,
+    serverNow: Date.now(),
+    score: run.score,
+    timeout,
+  });
+}
+
+async function apiAnswer(request, env) {
+  const now = Date.now(); // arrival time decides whether the answer is late
+  const player = requirePlayer(request);
+  const { date, index, answer } = await readBody(request);
+  requireDate(date);
+  if (!Number.isInteger(index) || index < 0 || index >= QUESTIONS_PER_DAY) {
+    throw new HttpError(400, 'bad_index', 'Unknown question number.');
+  }
+  if (typeof answer !== 'string' || answer.length > MAX_INPUT || !normalize(answer)) {
+    throw new HttpError(400, 'bad_answer', `Answers must be 1 to ${MAX_INPUT} characters.`);
+  }
+
+  const reply = async (row) => {
+    const run = await getRun(env, player, date);
+    return json({ ...publicResult(row), score: run.score, completed: run.completed_at !== null });
+  };
+
+  const stored = await getAnswer(env, player, date, index);
+  if (stored) return reply(stored);
+
+  const run = await getRun(env, player, date);
+  requireOpenDate(date, run, now);
+  if (!run || run.current_q !== index || run.q_started_at === null) {
+    throw new HttpError(409, 'out_of_order', 'That question is not open.');
+  }
+
+  const submitted = answer.trim();
+  let result = { submitted, outcome: 'timeout' };
+  if (!isExpired(run, now)) {
+    const day = await requireDay(env, date);
+    const match = matchAnswer(day.questions[index], submitted);
+    result = {
+      submitted,
+      outcome: match.valid ? 'valid' : 'invalid',
+      answer: match.answer,
+      rarity: match.rarity,
+    };
+  }
+  return reply(await saveResult(env, run, result, now));
+}
+
+async function apiResult(request, env) {
+  const player = requirePlayer(request);
+  const date = new URL(request.url).searchParams.get('date');
+  requireDate(date);
+  const run = await getRun(env, player, date);
+  if (!run || run.completed_at === null) {
+    throw new HttpError(404, 'no_result', 'No completed drill for that date.');
+  }
+  const day = await loadDay(env, date);
+  const { results: rows } = await env.DB.prepare(
+    'SELECT * FROM answers WHERE player_id = ? AND date = ? ORDER BY q_index',
+  ).bind(player, date).all();
+  return json({
+    date,
+    number: puzzleNumber(env, date),
+    score: run.score,
+    completedAt: run.completed_at,
+    results: rows.map((row) => ({
+      category: day?.questions[row.q_index]?.category ?? null,
+      prompt: day?.questions[row.q_index]?.prompt ?? null,
+      ...publicResult(row),
+    })),
+  });
 }
 
 // ================= VALIDATOR =================
@@ -290,6 +517,7 @@ async function adminPublish(request, env) {
   }
   for (const d of days) {
     await env.QUESTIONS.put(`day:${d.date}`, JSON.stringify({ date: d.date, questions: d.questions }));
+    dayCache.delete(d.date);
   }
   return json({ published: days.map((d) => d.date) });
 }
@@ -317,6 +545,10 @@ async function adminCoverage(env) {
 async function route(request, env) {
   const { pathname } = new URL(request.url);
   const key = `${request.method} ${pathname}`;
+  if (key === 'GET /api/today') return apiToday(request, env);
+  if (key === 'POST /api/question') return apiQuestion(request, env);
+  if (key === 'POST /api/answer') return apiAnswer(request, env);
+  if (key === 'GET /api/result') return apiResult(request, env);
   if (pathname.startsWith('/admin/')) {
     await requireAdmin(request, env);
     if (key === 'POST /admin/validate') return adminValidate(request);
