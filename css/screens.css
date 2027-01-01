@@ -1,0 +1,71 @@
+.screen {
+  width: min(34rem, 100%);
+  margin: 0 auto;
+  padding: calc(1rem + env(safe-area-inset-top)) calc(1rem + env(safe-area-inset-right))
+           calc(1.5rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left));
+}
+.screen > .panel button.primary { width: 100%; margin-bottom: .75rem; }
+
+/* ---------- Menu: a cross-section of the mine ---------- */
+body[data-screen="menu"] {
+  background:
+    linear-gradient(to bottom,
+      #27455C 0 11rem,
+      #4F8A45 11rem 11.75rem,
+      #6B4A30 11.75rem 19rem,
+      #4A3426 19rem 28rem,
+      #2F2A2B 28rem 38rem,
+      var(--bg) 38rem);
+}
+.masthead { min-height: 11rem; text-align: center; padding-top: 2.5rem; }
+.logo {
+  font-size: clamp(2.5rem, 13vw, 4.5rem);
+  color: var(--gold);
+  text-shadow: 0 5px 0 var(--edge);
+  margin: 0;
+}
+.tagline { font-weight: 600; text-shadow: 0 2px 0 var(--edge); }
+.menu-panel { margin-top: 2rem; text-align: center; }
+.puzzle { font-family: var(--font-title); }
+.row { display: flex; flex-wrap: wrap; gap: .75rem; }
+.row button { flex: 1 1 10rem; }
+
+/* ---------- How to Play ---------- */
+table { width: 100%; border-collapse: collapse; margin-bottom: 1rem; }
+th, td { text-align: left; padding: .3rem .25rem; border-bottom: 1px solid #6b5a4d; }
+th:last-child, td:last-child { text-align: right; }
+
+/* ---------- Game: compact so it fits above a phone keyboard ---------- */
+.hud { display: flex; justify-content: space-between; font-weight: 700; }
+
+.timer { display: flex; align-items: center; gap: .75rem; margin: .25rem 0 .5rem; }
+.seconds { font: 2rem/1 var(--font-title); min-width: 2.5ch; font-variant-numeric: tabular-nums; }
+.fuse { flex: 1; height: 14px; border: 2px solid var(--edge); background: var(--panel); }
+.fuse div { height: 100%; background: var(--gold); }
+.timer.warning .seconds { color: #FF7A66; }
+.timer.warning .fuse div {
+  background: repeating-linear-gradient(135deg, #FF7A66 0 8px, #B93F2E 8px 16px);
+}
+
+.question { margin-bottom: .75rem; }
+.question h2 { font-family: var(--font-body); font-size: 1.35rem; margin-bottom: .25rem; }
+.category { color: var(--copper); font-weight: 700; margin: 0; }
+.rule { color: var(--muted); margin: 0; }
+
+#game-form { display: flex; gap: .5rem; align-items: flex-start; }
+#game-form input { flex: 1; min-width: 0; }
+#game-form button { min-height: 48px; min-width: 6rem; }
+
+.status:empty, .notice:empty, .rule:empty { display: none; }
+.status { margin-top: .75rem; color: var(--muted); }
+.notice { border-left: 4px solid #FF7A66; padding-left: .75rem; font-weight: 600; }
+
+.feedback { margin-bottom: .75rem; padding: .75rem 1rem; }
+.feedback p { margin: 0; }
+.verdict { font: 1.15rem var(--font-title); }
+.find { font-weight: 700; font-size: 1.2rem; }
+
+/* ---------- End screen ---------- */
+.big { font: 3rem/1.1 var(--font-title); color: var(--gold); margin: 0; }
+
+table { overflow-wrap: normal; }
