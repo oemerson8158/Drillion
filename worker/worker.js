@@ -7,6 +7,7 @@ const CATEGORIES = ['Animals', 'Geography', 'Science', 'History', 'Food', 'Sport
   'Technology', 'Nature', 'General Knowledge', 'Literature', 'Mathematics'];
 const QUESTIONS_PER_DAY = 7;
 const QUESTION_MS = 25_000;
+const MAX_GUESSES = 10;                // the tenth wrong guess closes the question
 const GRACE_MS = 1_500;                // extra time allowed for network delay
 const FINISH_WINDOW_MS = 30 * 60_000;  // yesterday's run can be finished this long after reset
 const CACHE_MS = 5 * 60_000;
@@ -233,27 +234,56 @@ const publicResult = (row) => ({
   points: row.points,
 });
 
+const countMisses = async (env, player, date, index) =>
+  (await env.DB.prepare('SELECT COUNT(*) AS n FROM misses WHERE player_id = ? AND date = ? AND q_index = ?')
+    .bind(player, date, index).first()).n;
+
+// Keeps one wrong guess. A repeat, an 11th guess or a finished question adds nothing.
+async function saveMiss(env, run, guess, now) {
+  const { player_id: player, date, current_q: index } = run;
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO misses (player_id, date, q_index, guess, created_at)
+     SELECT ?, ?, ?, ?, ?
+     WHERE EXISTS (SELECT 1 FROM runs WHERE player_id = ? AND date = ? AND current_q = ?)
+       AND (SELECT COUNT(*) FROM misses WHERE player_id = ? AND date = ? AND q_index = ?) < ?`,
+  ).bind(player, date, index, guess, now, player, date, index, player, date, index, MAX_GUESSES).run();
+}
+
+// The result of a question that closes without a new answer
+async function closedResult(env, run) {
+  const last = await env.DB.prepare(
+    `SELECT guess FROM misses WHERE player_id = ? AND date = ? AND q_index = ?
+     ORDER BY created_at DESC LIMIT 1`,
+  ).bind(run.player_id, run.date, run.current_q).first();
+  return last ? { submitted: last.guess, outcome: 'invalid' } : { outcome: 'timeout' };
+}
+
 // Stores one result and advances the run, in one transaction.
 // Both statements do nothing if the run has already moved past this question.
+// A valid answer is also refused once the guesses are used up, even if requests race.
 async function saveResult(env, run, result, now) {
   const { player_id: player, date, current_q: index } = run;
   const { submitted = null, outcome, answer = null, rarity = null } = result;
   const points = outcome === 'valid' ? POINTS[rarity] : 0;
+  const limit = outcome === 'valid' ? MAX_GUESSES : MAX_GUESSES + 1;
   await env.DB.batch([
     env.DB.prepare(
       `INSERT OR IGNORE INTO answers
          (player_id, date, q_index, submitted, outcome, answer, rarity, points, created_at)
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE EXISTS (SELECT 1 FROM runs WHERE player_id = ? AND date = ? AND current_q = ?)`,
-    ).bind(player, date, index, submitted, outcome, answer, rarity, points, now, player, date, index),
+       WHERE EXISTS (SELECT 1 FROM runs WHERE player_id = ? AND date = ? AND current_q = ?)
+         AND (SELECT COUNT(*) FROM misses WHERE player_id = ? AND date = ? AND q_index = ?) < ?`,
+    ).bind(player, date, index, submitted, outcome, answer, rarity, points, now,
+      player, date, index, player, date, index, limit),
     env.DB.prepare(
       `UPDATE runs SET
          score = (SELECT COALESCE(SUM(points), 0) FROM answers WHERE player_id = ? AND date = ?),
          current_q = current_q + 1,
          q_started_at = NULL,
          completed_at = CASE WHEN current_q + 1 >= ? THEN ? ELSE NULL END
-       WHERE player_id = ? AND date = ? AND current_q = ?`,
-    ).bind(player, date, QUESTIONS_PER_DAY, now, player, date, index),
+       WHERE player_id = ? AND date = ? AND current_q = ?
+         AND EXISTS (SELECT 1 FROM answers WHERE player_id = ? AND date = ? AND q_index = ?)`,
+    ).bind(player, date, QUESTIONS_PER_DAY, now, player, date, index, player, date, index),
   ]);
   return getAnswer(env, player, date, index);
 }
@@ -295,7 +325,7 @@ async function apiQuestion(request, env) {
 
   let timeout = null;
   if (run.completed_at === null && isExpired(run, now)) {
-    timeout = publicResult(await saveResult(env, run, { outcome: 'timeout' }, now));
+    timeout = publicResult(await saveResult(env, run, await closedResult(env, run), now));
     run = await getRun(env, player, date);
   }
 
@@ -331,12 +361,15 @@ async function apiQuestion(request, env) {
 async function apiAnswer(request, env) {
   const now = Date.now(); // arrival time decides whether the answer is late
   const player = requirePlayer(request);
-  const { date, index, answer } = await readBody(request);
+  const body = await readBody(request);
+  const { date, index } = body;
+  const final = body.final === true; // the countdown ended: close the question
+  const answer = final && body.answer === undefined ? '' : body.answer;
   requireDate(date);
   if (!Number.isInteger(index) || index < 0 || index >= QUESTIONS_PER_DAY) {
     throw new HttpError(400, 'bad_index', 'Unknown question number.');
   }
-  if (typeof answer !== 'string' || answer.length > MAX_INPUT || !normalize(answer)) {
+  if (typeof answer !== 'string' || answer.length > MAX_INPUT || (!final && !normalize(answer))) {
     throw new HttpError(400, 'bad_answer', `Answers must be 1 to ${MAX_INPUT} characters.`);
   }
 
@@ -355,18 +388,35 @@ async function apiAnswer(request, env) {
   }
 
   const submitted = answer.trim();
-  let result = { submitted, outcome: 'timeout' };
-  if (!isExpired(run, now)) {
-    const day = await requireDay(env, date);
-    const match = matchAnswer(day.questions[index], submitted);
-    result = {
-      submitted,
-      outcome: match.valid ? 'valid' : 'invalid',
-      answer: match.answer,
-      rarity: match.rarity,
-    };
+  const guess = normalize(submitted);
+  // Late, or the countdown ended with an empty box
+  if (isExpired(run, now) || !guess) {
+    return reply(await saveResult(env, run, await closedResult(env, run), now));
   }
-  return reply(await saveResult(env, run, result, now));
+
+  const day = await requireDay(env, date);
+  const match = matchAnswer(day.questions[index], submitted);
+  if (match.valid) {
+    const row = await saveResult(env, run,
+      { submitted, outcome: 'valid', answer: match.answer, rarity: match.rarity }, now);
+    if (row) return reply(row);
+    // No row means the guesses were already used up
+  } else {
+    await saveMiss(env, run, guess, now);
+    const finished = await getAnswer(env, player, date, index);
+    if (finished) return reply(finished);
+    const used = await countMisses(env, player, date, index);
+    if (!final && used < MAX_GUESSES) {
+      return json({
+        accepted: false,
+        index,
+        guessesLeft: MAX_GUESSES - used,
+        score: run.score,
+        completed: false,
+      });
+    }
+  }
+  return reply(await saveResult(env, run, { submitted, outcome: 'invalid' }, now));
 }
 
 async function apiResult(request, env) {

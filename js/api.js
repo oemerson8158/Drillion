@@ -47,4 +47,5 @@ async function request(path, body) {
 
 export const getToday = () => request('/api/today');
 export const getQuestion = (date) => request('/api/question', { date });
-export const sendAnswer = (date, index, answer) => request('/api/answer', { date, index, answer });
+export const sendAnswer = (date, index, answer, final) =>
+  request('/api/answer', { date, index, answer, final });

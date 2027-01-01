@@ -3,7 +3,6 @@ import { getQuestion, sendAnswer } from '../api.js';
 import { depthText, el, tierLabel } from './format.js';
 
 const QUESTION_MS = 25000;     // for the bar only; the server sets the real deadline
-const TIMEOUT_WAIT_MS = 2000;  // past the server's 1.5 s grace
 const FEEDBACK_MS = 3000;
 const NEXT_GUARD_MS = 600;     // stops a double Enter from skipping feedback
 
@@ -13,7 +12,7 @@ let hooks;
 let date;
 let score;
 let question = null;
-let state = 'idle'; // loading | open | sending | waiting | feedback | idle
+let state = 'idle'; // loading | open | sending | feedback | idle
 let completed = false;
 let canAdvance = false;
 let remaining = () => 0;
@@ -42,10 +41,8 @@ function tick() {
   $('game-seconds').textContent = Math.ceil(ms / 1000);
   $('game-bar').style.width = `${Math.min(100, (ms / QUESTION_MS) * 100)}%`;
   $('game-timer').classList.toggle('warning', ms <= 5000);
-  if (ms === 0 && state === 'open') {
-    if (hasText($('game-input').value)) submit();
-    else waitForTimeout();
-  }
+  // Time's up: send whatever is typed, even nothing, and let the server decide
+  if (ms === 0 && state === 'open') submit(true);
 }
 
 function startTicker() {
@@ -100,16 +97,6 @@ function showQuestion(data) {
   startTicker();
 }
 
-// Nothing typed: wait until the server's deadline has passed, then ask again.
-// The server records the timeout and sends the next question with a notice.
-function waitForTimeout() {
-  clearInterval(ticker);
-  state = 'waiting';
-  lock(true);
-  $('game-message').textContent = 'Time’s up.';
-  later(loadQuestion, Math.max(0, TIMEOUT_WAIT_MS + remaining()));
-}
-
 function reopen(message) {
   state = 'open';
   lock(false);
@@ -118,18 +105,26 @@ function reopen(message) {
   startTicker();
 }
 
-async function submit() {
+// A wrong guess with time left: clear the box and carry on, with the timer still running
+function retry({ guessesLeft }) {
+  $('game-input').value = '';
+  const warning = guessesLeft <= 3 ? ` (${guessesLeft} ${guessesLeft === 1 ? 'guess' : 'guesses'} left)` : '';
+  reopen(`Not accepted, try again${warning}`);
+}
+
+async function submit(final = false) {
   state = 'sending';
   clearInterval(ticker);
   lock(true);
   $('game-message').textContent = '';
   try {
-    showFeedback(await sendAnswer(date, question.index, $('game-input').value));
+    const result = await sendAnswer(date, question.index, $('game-input').value, final);
+    if (result.accepted === false) retry(result);
+    else showFeedback(result);
   } catch (err) {
     const timeLeft = remaining() > 0;
     if (err.code === 'bad_answer') {
-      if (timeLeft) reopen('Type an answer first.');
-      else waitForTimeout();
+      reopen('Type an answer first.'); // at zero, the ticker then closes the question
     } else if (err.code === 'out_of_order') {
       loadQuestion();
     } else if ((!err.status || err.status >= 500) && timeLeft) {
@@ -146,11 +141,12 @@ function showFeedback(result) {
   score = result.score;
   showScore();
   $('game-notice').textContent = '';
+  $('game-message').textContent = '';
 
   const panel = el('div', 'panel feedback');
-  const verdicts = { valid: 'Accepted', invalid: 'Not accepted', timeout: 'Too late' };
+  const verdicts = { valid: 'Accepted', invalid: 'Not accepted', timeout: 'Time’s up' };
   panel.append(el('p', 'verdict', verdicts[result.outcome]));
-  panel.append(el('p', '', `You answered: ${result.submitted ?? 'nothing'}`));
+  if (result.submitted) panel.append(el('p', '', `You answered: ${result.submitted}`));
   if (result.outcome === 'valid') {
     if (result.answer.toLowerCase() !== result.submitted.toLowerCase()) {
       panel.append(el('p', '', `Counted as: ${result.answer}`));
@@ -226,7 +222,7 @@ export function initGame(callbacks) {
       if (canAdvance) next();
     } else if (state === 'open') {
       if (hasText($('game-input').value)) submit();
-      else $('game-message').textContent = 'Type an answer first.';
+      else $('game-message').textContent ||= 'Type an answer first.';
     }
   });
 

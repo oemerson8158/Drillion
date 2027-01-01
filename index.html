@@ -37,7 +37,7 @@
         <thead><tr><th scope="col">Find</th><th scope="col">How rare</th><th scope="col">Points</th></tr></thead>
         <tbody id="help-tiers"></tbody>
       </table>
-      <p>You get one answer per question. A wrong or late answer scores 0, and you can’t go back.</p>
+      <p>If an answer isn’t accepted, keep trying until the 25 seconds run out, up to 10 guesses per question. A question with no accepted answer scores 0, and you can’t go back.</p>
       <p>You get one attempt a day. A new drill opens at 00:00 UTC.</p>
       <p>Drillion stores a random ID and the answers you type, with no names or emails. They are deleted after 90 days.</p>
       <button id="help-back" type="button" class="primary">Back to menu</button>
@@ -60,13 +60,13 @@
       <p id="game-rule" class="rule"></p>
     </div>
     <div id="game-feedback" aria-live="polite"></div>
+    <p id="game-message" class="status" role="status"></p>
     <form id="game-form" autocomplete="off">
       <label for="game-input" class="sr-only">Your answer</label>
       <input id="game-input" type="text" maxlength="80" autocomplete="off" autocorrect="off"
              autocapitalize="off" spellcheck="false" enterkeyhint="send" aria-describedby="game-message">
       <button id="game-submit" type="submit" class="primary">Submit</button>
     </form>
-    <p id="game-message" class="status" role="status"></p>
   </main>
 
   <main id="screen-results" class="screen" hidden>
